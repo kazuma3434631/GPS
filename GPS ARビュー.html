@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>GPS ARビュー</title>
+<meta name="claude:search" content="スマホのGPSと向きセンサーを使い、相手のスマホや指定した地点の方向をカメラ映像の上にマーカーで重ねて表示するAR風ツール。2台で開くとお互いの位置が見える。位置情報ARや簡易ロケーションベースARに近い。">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#0b0f14;--fg:#f2f5f7;--acc:#35d0a0;--pn:rgba(12,16,22,.8)}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;overflow:hidden}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover}
+#top{position:fixed;left:0;right:0;top:0;padding:calc(env(safe-area-inset-top,0px) + 8px) 12px 8px;background:var(--pn);font-size:12px;line-height:1.6;z-index:3}
+#msg{color:#ffd166}
+#start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;background:var(--bg)}
+#start p{max-width:320px;font-size:14px;line-height:1.7;margin:0}
+button{font:inherit;color:var(--fg);background:#222c38;border:1px solid #3a4756;border-radius:10px;padding:10px 14px}
+button.main{background:var(--acc);color:#04130d;border:0;font-weight:700;font-size:16px;padding:14px 28px}
+#gear{position:fixed;right:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 12px);z-index:4;width:46px;height:46px;padding:0;border-radius:50%;font-size:20px}
+#panel{position:fixed;left:0;right:0;bottom:0;z-index:4;background:var(--pn);padding:12px 12px calc(env(safe-area-inset-bottom,0px) + 70px);display:none;font-size:13px}
+#panel.on{display:block}
+#panel .row{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+#panel input[type=text]{flex:1;min-width:140px;font:inherit;color:var(--fg);background:#141b24;border:1px solid #3a4756;border-radius:8px;padding:8px}
+#panel input[type=range]{flex:1}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="c"></canvas>
+<div id="top"><div id="st">待機中</div><div id="msg"></div></div>
+<div id="start">
+  <h2 style="margin:0">📍 GPS ARビュー</h2>
+  <p>カメラ・位置情報・向きセンサーを使います。2台でこのページを開くと、お互いの位置がカメラ映像の上に表示されます。</p>
+  <button class="main" id="go">開始する</button>
+</div>
+<button id="gear">⚙</button>
+<div id="panel">
+  <div class="row"><span>画角</span><input type="range" id="fov" min="30" max="90" value="55"><span id="fovv">55°</span></div>
+  <div class="row"><button id="t30">東30mにテスト目標</button><button id="clr">テスト目標を消す</button></div>
+  <div class="row"><input type="text" id="ll" placeholder="目標の緯度,経度 (例 35.5,134.2)"><button id="add">追加</button></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const R=Math.PI/180;
+const S={me:null,heading:null,pitch:0,peers:[],tests:[],fov:55,room:null,conn:false,sensor:false};
+const msg=t=>{$('msg').textContent=t||''};
+
+function dist(a,b){const dl=(b.lat-a.lat)*R,dg=(b.lng-a.lng)*R;const x=Math.sin(dl/2)**2+Math.cos(a.lat*R)*Math.cos(b.lat*R)*Math.sin(dg/2)**2;return 12742000*Math.asin(Math.sqrt(x))}
+function bearing(a,b){const p1=a.lat*R,p2=b.lat*R,dg=(b.lng-a.lng)*R;return (Math.atan2(Math.sin(dg)*Math.cos(p2),Math.cos(p1)*Math.sin(p2)-Math.sin(p1)*Math.cos(p2)*Math.cos(dg))/R+360)%360}
+
+/* 向き */
+function setHeading(h){
+  if(S.heading==null){S.heading=h;return}
+  const d=((h-S.heading+540)%360)-180;
+  S.heading=(S.heading+d*0.2+360)%360;
+}
+function onOri(e){
+  if(e.beta!=null)S.pitch=Math.max(-80,Math.min(80,e.beta-90));
+  if(e.webkitCompassHeading!=null){S.sensor=true;setHeading(e.webkitCompassHeading);return}
+  if(e.alpha!=null&&e.absolute){
+    S.sensor=true;
+    const x=e.beta*R,y=e.gamma*R,z=e.alpha*R;
+    const cY=Math.cos(y),cZ=Math.cos(z),sX=Math.sin(x),sY=Math.sin(y),sZ=Math.sin(z);
+    const vx=-cZ*sY-sZ*sX*cY,vy=-sZ*sY+cZ*sX*cY;
+    setHeading((Math.atan2(vx,vy)/R+360)%360);
+  }
+}
+
+/* 開始 */
+$('go').onclick=async()=>{
+  $('start').style.display='none';
+  try{
+    if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission){
+      const r=await DeviceOrientationEvent.requestPermission();
+      if(r!=='granted')msg('向きセンサーが許可されていません');
+    }
+  }catch(e){}
+  addEventListener('deviceorientationabsolute',onOri,true);
+  addEventListener('deviceorientation',onOri,true);
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
+    $('v').srcObject=s;
+  }catch(e){msg('カメラを使えません（黒背景で表示します）')}
+  if(!navigator.geolocation){msg('位置情報に対応していません');return}
+  navigator.geolocation.watchPosition(p=>{
+    S.me={lat:p.coords.latitude,lng:p.coords.longitude,acc:p.coords.accuracy};
+    if(S.room)S.room.presence({lat:S.me.lat,lng:S.me.lng,acc:Math.round(S.me.acc),t:Date.now()}).catch(()=>{});
+  },e=>msg('位置情報エラー: '+e.message),{enableHighAccuracy:true,maximumAge:1000,timeout:20000});
+};
+
+/* 2台間の共有（room） */
+(async()=>{
+  try{
+    if(!window.claude)return;
+    const room=await claude.use('room');
+    if(!room)return;
+    S.room=room;
+    room.onPeers(c=>{S.peers=c.peers.filter(p=>!p.isMe&&p.presence&&typeof p.presence.lat==='number')},()=>{});
+    room.onConnection(v=>{S.conn=v},()=>{});
+    if(S.me)room.presence({lat:S.me.lat,lng:S.me.lng,acc:Math.round(S.me.acc),t:Date.now()}).catch(()=>{});
+  }catch(e){}
+})();
+
+/* 操作パネル */
+$('gear').onclick=()=>$('panel').classList.toggle('on');
+$('fov').oninput=e=>{S.fov=+e.target.value;$('fovv').textContent=S.fov+'°'};
+$('t30').onclick=()=>{
+  if(!S.me){msg('現在地を取得中です');return}
+  S.tests.push({lat:S.me.lat,lng:S.me.lng+30/(111320*Math.cos(S.me.lat*R)),label:'テスト'+(S.tests.length+1),color:'#ffd166'});
+};
+$('clr').onclick=()=>{S.tests=[]};
+$('add').onclick=()=>{
+  const m=$('ll').value.split(/[,\s]+/).map(Number);
+  if(m.length>=2&&isFinite(m[0])&&isFinite(m[1])&&Math.abs(m[0])<=90&&Math.abs(m[1])<=180){
+    S.tests.push({lat:m[0],lng:m[1],label:'目標'+(S.tests.length+1),color:'#7cc4ff'});$('ll').value='';
+  }else msg('「緯度,経度」の形式で入力してください');
+};
+
+/* 描画 */
+const cv=$('c'),cx=cv.getContext('2d');
+function colorOf(id){let h=0;for(const ch of id)h=(h*31+ch.charCodeAt(0))%360;return 'hsl('+h+',85%,62%)'}
+function fmt(d){return d<1000?Math.round(d)+'m':(d/1000).toFixed(2)+'km'}
+function label(t,x,y,col){
+  cx.font='600 13px system-ui,sans-serif';
+  const w=cx.measureText(t).width+14;
+  cx.fillStyle='rgba(8,12,18,.78)';cx.beginPath();cx.roundRect(x-w/2,y,w,24,8);cx.fill();
+  cx.strokeStyle=col;cx.lineWidth=1.5;cx.stroke();
+  cx.fillStyle='#fff';cx.textAlign='center';cx.textBaseline='middle';cx.fillText(t,x,y+12);
+}
+function frame(){
+  const dpr=devicePixelRatio||1,W=innerWidth,H=innerHeight;
+  if(cv.width!==W*dpr||cv.height!==H*dpr){cv.width=W*dpr;cv.height=H*dpr}
+  cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);
+  const targets=S.peers.map(p=>({lat:p.presence.lat,lng:p.presence.lng,acc:p.presence.acc,label:'相手 '+p.peer.slice(0,4),color:colorOf(p.peer)})).concat(S.tests);
+  if(S.me&&S.heading!=null){
+    const pxH=W/S.fov,vfov=S.fov*H/W,hy=H/2+S.pitch*(H/vfov);
+    for(const t of targets){
+      const d=dist(S.me,t),rel=((bearing(S.me,t)-S.heading+540)%360)-180;
+      const txt=t.label+' '+fmt(d)+(t.acc?' ±'+t.acc+'m':'');
+      const x=W/2+rel*pxH;
+      if(Math.abs(rel)<S.fov/2+4){
+        const y=Math.max(110,Math.min(H-170,hy));
+        cx.strokeStyle=t.color;cx.lineWidth=2;cx.beginPath();cx.moveTo(x,y);cx.lineTo(x,y+90);cx.stroke();
+        cx.fillStyle=t.color;cx.beginPath();cx.arc(x,y,11,0,7);cx.fill();
+        cx.strokeStyle='#fff';cx.lineWidth=2;cx.stroke();
+        label(txt,Math.max(70,Math.min(W-70,x)),y-40,t.color);
+      }else{
+        const right=rel>0,ex=right?W-26:26,ey=Math.max(140,Math.min(H-200,hy));
+        cx.fillStyle=t.color;cx.beginPath();
+        if(right){cx.moveTo(ex+14,ey);cx.lineTo(ex-10,ey-14);cx.lineTo(ex-10,ey+14)}
+        else{cx.moveTo(ex-14,ey);cx.lineTo(ex+10,ey-14);cx.lineTo(ex+10,ey+14)}
+        cx.fill();
+        label(fmt(d),ex+(right?-34:34),ey+18,t.color);
+      }
+    }
+  }
+  const others=S.peers.length;
+  let st=S.me?'現在地 '+S.me.lat.toFixed(5)+', '+S.me.lng.toFixed(5)+'（±'+Math.round(S.me.acc)+'m）':'現在地を取得中…';
+  st+='<br>向き '+(S.heading!=null?Math.round(S.heading)+'°':(S.sensor?'…':'センサー待ち'))+' ／ 相手 '+(S.room?others+'台':'未接続（単独モード）');
+  if($('st').dataset.v!==st){$('st').dataset.v=st;$('st').innerHTML=st}
+  requestAnimationFrame(frame);
+}
+frame();
+</script>
+</body>
+</html>
