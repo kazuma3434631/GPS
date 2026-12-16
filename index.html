@@ -23,6 +23,7 @@ button.main{background:var(--acc);color:#04130d;border:0;font-weight:700;font-si
 #panel input[type=text]{flex:1;min-width:140px;font:inherit;color:var(--fg);background:#141b24;border:1px solid #3a4756;border-radius:8px;padding:8px}
 #panel input[type=range]{flex:1}
 </style>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body>
 <video id="v" playsinline muted autoplay></video>
@@ -31,6 +32,7 @@ button.main{background:var(--acc);color:#04130d;border:0;font-weight:700;font-si
 <div id="start">
   <h2 style="margin:0">📍 GPS ARビュー</h2>
   <p>カメラ・位置情報・向きセンサーを使います。2台でこのページを開くと、お互いの位置がカメラ映像の上に表示されます。</p>
+  <input id="code" type="text" placeholder="ルーム名（2台で同じ文字列）" autocapitalize="off" style="font:inherit;color:var(--fg);background:#141b24;border:1px solid #3a4756;border-radius:10px;padding:12px;width:240px;text-align:center">
   <button class="main" id="go">開始する</button>
 </div>
 <button id="gear">⚙</button>
@@ -69,6 +71,8 @@ function onOri(e){
 /* 開始 */
 $('go').onclick=async()=>{
   $('start').style.display='none';
+  const code=$('code').value.trim();
+  if(!window.claude){if(code)startP2P(code);else msg('ルーム名を入れると2台で共有できます（今は単独モード）');}
   try{
     if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission){
       const r=await DeviceOrientationEvent.requestPermission();
@@ -85,6 +89,7 @@ $('go').onclick=async()=>{
   navigator.geolocation.watchPosition(p=>{
     S.me={lat:p.coords.latitude,lng:p.coords.longitude,acc:p.coords.accuracy};
     if(S.room)S.room.presence({lat:S.me.lat,lng:S.me.lng,acc:Math.round(S.me.acc),t:Date.now()}).catch(()=>{});
+    sendMe();
   },e=>msg('位置情報エラー: '+e.message),{enableHighAccuracy:true,maximumAge:1000,timeout:20000});
 };
 
@@ -100,6 +105,27 @@ $('go').onclick=async()=>{
     if(S.me)room.presence({lat:S.me.lat,lng:S.me.lng,acc:Math.round(S.me.acc),t:Date.now()}).catch(()=>{});
   }catch(e){}
 })();
+
+/* P2P共有（PeerJS）: 同じルーム名の2台をつなぐ */
+S.tag=Math.random().toString(36).slice(2,5);
+function sendMe(){if(S.send&&S.me)S.send({lat:S.me.lat,lng:S.me.lng,acc:Math.round(S.me.acc),n:S.tag})}
+function startP2P(code){
+  const base='gpsar-'+code.replace(/[^\w-]/g,'');
+  const links={};
+  const upd=()=>{S.peers=Object.keys(links).filter(k=>links[k].d).map(k=>({peer:k,isMe:false,presence:links[k].d}))};
+  const hook=c=>{
+    links[c.peer]={c,d:null};
+    c.on('open',sendMe);
+    c.on('data',d=>{if(d&&typeof d.lat==='number'&&links[c.peer]){links[c.peer].d=d;upd()}});
+    c.on('close',()=>{delete links[c.peer];upd()});
+    c.on('error',()=>{});
+  };
+  S.send=d=>{for(const k in links)if(links[k].c.open)links[k].c.send(d)};
+  const guest=()=>{const g=new Peer();g.on('open',()=>hook(g.connect(base)));g.on('error',e=>msg('接続エラー: '+e.type))};
+  const host=new Peer(base);
+  host.on('connection',hook);
+  host.on('error',e=>{if(e.type==='unavailable-id')guest();else msg('接続エラー: '+e.type)});
+}
 
 /* 操作パネル */
 $('gear').onclick=()=>$('panel').classList.toggle('on');
@@ -131,7 +157,7 @@ function frame(){
   const dpr=devicePixelRatio||1,W=innerWidth,H=innerHeight;
   if(cv.width!==W*dpr||cv.height!==H*dpr){cv.width=W*dpr;cv.height=H*dpr}
   cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,W,H);
-  const targets=S.peers.map(p=>({lat:p.presence.lat,lng:p.presence.lng,acc:p.presence.acc,label:'相手 '+p.peer.slice(0,4),color:colorOf(p.peer)})).concat(S.tests);
+  const targets=S.peers.map(p=>({lat:p.presence.lat,lng:p.presence.lng,acc:p.presence.acc,label:'相手 '+(p.presence.n||p.peer.slice(0,4)),color:colorOf(p.peer)})).concat(S.tests);
   if(S.me&&S.heading!=null){
     const pxH=W/S.fov,vfov=S.fov*H/W,hy=H/2+S.pitch*(H/vfov);
     for(const t of targets){
@@ -156,7 +182,7 @@ function frame(){
   }
   const others=S.peers.length;
   let st=S.me?'現在地 '+S.me.lat.toFixed(5)+', '+S.me.lng.toFixed(5)+'（±'+Math.round(S.me.acc)+'m）':'現在地を取得中…';
-  st+='<br>向き '+(S.heading!=null?Math.round(S.heading)+'°':(S.sensor?'…':'センサー待ち'))+' ／ 相手 '+(S.room?others+'台':'未接続（単独モード）');
+  st+='<br>向き '+(S.heading!=null?Math.round(S.heading)+'°':(S.sensor?'…':'センサー待ち'))+' ／ 相手 '+(S.room||S.send?others+'台':'未接続（単独モード）');
   if($('st').dataset.v!==st){$('st').dataset.v=st;$('st').innerHTML=st}
   requestAnimationFrame(frame);
 }
